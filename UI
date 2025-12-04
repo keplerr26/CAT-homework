@@ -1,0 +1,939 @@
+# 使用Rasch模型，EAP估计，b最优策略
+# 加载必要的包
+library(shiny)
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(shinyWidgets)
+
+# 1. 读取题库数据
+read_item_bank <- function(file_path) {
+  # 读取Excel文件
+  data <- read_excel(file_path)
+  
+  item_bank <- list()
+  for (i in 1:nrow(data)) {
+    item_bank[[i]] <- list(
+      id = data$题号[i],
+      content = data$题目[i],
+      difficulty = data$难度[i],
+      correct_answer = as.character(data$答案[i]),
+      answer_analysis = data$`答案与解析`[i]
+    )
+  }
+  return(item_bank)
+}
+
+# 2. EAP估计函数
+eap_estimation <- function(responses, difficulties) {
+  # Rasch模型：d = -a*b，这里a=1（Rasch模型），所以d = -b
+  d <- -difficulties
+  a <- rep(1, length(difficulties))  # Rasch模型区分度固定为1
+  c <- rep(0, length(difficulties))  # 猜测参数为0
+  
+  # 计算后验分布
+  posterior_dist <- function(theta, d, a, c, responses) {
+    pd <- dnorm(theta)  # 标准正态先验
+    for (i in 1:length(responses)) {
+      z <- a[i] * theta + d[i]
+      p_correct <- 1 / (1 + exp(-z))  # Rasch模型
+      if (responses[i]) {
+        pd <- pd * p_correct
+      } else {
+        pd <- pd * (1 - p_correct)
+      }
+    }
+    return(pd)
+  }
+  
+  # 设置积分网格
+  theta_grid <- seq(-6, 6, 0.2)
+  
+  # 计算后验分布值
+  posterior_values <- sapply(theta_grid, function(theta) {
+    posterior_dist(theta, d, a, c, responses)
+  })
+  
+  # 计算EAP估计
+  eap <- sum(posterior_values * theta_grid) / sum(posterior_values)
+  
+  # 计算后验标准差
+  psd <- sqrt(sum(posterior_values * (theta_grid - eap)^2) / sum(posterior_values))
+  
+  return(list(theta_hat = eap, se = psd))
+}
+
+# 3. CAT算法核心函数（25题、精度0.45）
+select_next_item <- function(remaining_items, current_ability) {
+  if (length(remaining_items) == 0) return(NULL)
+  difficulties <- sapply(remaining_items, function(item) item$difficulty)
+  best_index <- which.min(abs(difficulties - current_ability))
+  return(remaining_items[[best_index]])
+}
+
+select_initial_item <- function(item_bank) {
+  difficulties <- sapply(item_bank, function(item) item$difficulty)
+  initial_index <- which.min(abs(difficulties))
+  return(item_bank[[initial_index]])
+}
+
+should_stop <- function(se, items_answered, max_items = 25, se_threshold = 0.45) {
+  se < se_threshold || items_answered >= max_items
+}
+
+# 4. Shiny应用UI
+ui <- fluidPage(
+  tags$head(
+    tags$style(HTML("
+      .well {
+        background-color: #f8f9fa;
+        border: 1px solid #dee2e6;
+      }
+      .question-box {
+        background-color: white;
+        border: 2px solid #007bff;
+        border-radius: 10px;
+        padding: 20px;
+        margin: 10px 0;
+      }
+      .result-box {
+        background-color: #e9ecef;
+        border-radius: 10px;
+        padding: 15px;
+        margin: 10px 0;
+      }
+      .option-btn {
+        margin: 5px;
+        width: 80px;
+      }
+      .status-panel {
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+        padding: 15px;
+        border-radius: 10px;
+        margin: 10px 0;
+      }
+    "))
+  ),
+  
+  titlePanel("CAT自适应考试系统 - 公务员考试模拟", windowTitle = "CAT考试"),
+  
+  sidebarLayout(
+    sidebarPanel(
+      width = 4,
+      wellPanel(
+        h4("考生信息"),
+        textInput("name", "姓名:", value = "", placeholder = "请输入您的姓名"),
+        selectInput("student_id", "学号:", choices = c("选择学号", paste0("2025", 1001:1020))),
+        actionButton("start_exam", "开始考试", class = "btn-primary btn-block"),
+        br(), br(),
+        
+        h4("考试控制"),
+        uiOutput("exam_controls"),
+        
+        br(),
+        h4("当前状态"),
+        uiOutput("current_status")
+      )
+    ),
+    
+    mainPanel(
+      width = 8,
+      # 欢迎页面
+      uiOutput("welcome_panel"),
+      
+      # 考试进行中
+      uiOutput("exam_panel"),
+      
+      # 考试结果
+      uiOutput("result_panel")
+    )
+  )
+)
+
+# 5. Shiny服务器逻辑
+server <- function(input, output, session) {
+  # 反应式值
+  rv <- reactiveValues(
+    exam_state = "not_started",
+    current_item = NULL,
+    remaining_items = list(),
+    answered_items = list(),
+    responses = logical(0),
+    user_answers = character(0),
+    correct_answers = character(0),
+    theta_history = numeric(0),
+    se_history = numeric(0),
+    start_time = NULL,
+    end_time = NULL
+  )
+  
+  # 读取题库
+  item_bank <- reactive({
+    read_item_bank('D:/Documents/BNU/课程/教育测量/CAT小组作业/题库.xlsx')
+  })
+  
+  # 欢迎面板
+  output$welcome_panel <- renderUI({
+    if (rv$exam_state == "not_started") {
+      tagList(
+        wellPanel(
+          h3("欢迎参加CAT自适应考试 - 公务员考试模拟"),
+          p("本系统采用计算机化自适应测验(CAT)技术，基于Rasch模型和EAP估计，能够根据您的答题情况动态调整题目难度。"),
+          br(),
+          h4("考试特点："),
+          tags$ul(
+            tags$li("题目难度会随着您的表现动态调整"),
+            tags$li("采用精度控制：标准误<0.45时自动结束"),
+            tags$li("最大题数限制：25题"),
+            tags$li("实时显示能力估计和测量精度")
+          ),
+          br(),
+          h4("操作说明："),
+          tags$ol(
+            tags$li("在左侧填写姓名和学号"),
+            tags$li("点击'开始考试'按钮"),
+            tags$li("阅读题目并从A/B/C/D中选择答案"),
+            tags$li("系统会自动选择下一题，直到考试结束")
+          )
+        )
+      )
+    }
+  })
+  
+  # 考试面板
+  output$exam_panel <- renderUI({
+    if (rv$exam_state == "in_progress" && !is.null(rv$current_item)) {
+      tagList(
+        wellPanel(
+          h3("考试进行中"),
+          div(class = "question-box",
+              h4(paste("第", length(rv$answered_items) + 1, "题")),
+              h5(paste("题目难度:", round(rv$current_item$difficulty, 2))),
+              hr(),
+              HTML(gsub("\n", "<br>", rv$current_item$content))
+          )
+        )
+      )
+    }
+  })
+  
+  # 考试控制
+  output$exam_controls <- renderUI({
+    if (rv$exam_state == "in_progress") {
+      tagList(
+        h5("请选择答案:"),
+        fluidRow(
+          column(3, actionButton("answer_A", "A", class = "btn-info option-btn")),
+          column(3, actionButton("answer_B", "B", class = "btn-info option-btn")),
+          column(3, actionButton("answer_C", "C", class = "btn-info option-btn")),
+          column(3, actionButton("answer_D", "D", class = "btn-info option-btn"))
+        ),
+        br(),
+        actionButton("end_exam", "提前结束考试", class = "btn-warning btn-block")
+      )
+    }
+  })
+  
+  # 当前状态
+  output$current_status <- renderUI({
+    if (rv$exam_state == "in_progress") {
+      if (length(rv$theta_history) > 0) {
+        current_theta <- tail(rv$theta_history, 1)
+        current_se <- tail(rv$se_history, 1)
+        progress_value <- max(0, min(100, (1 - current_se) * 100))
+        
+        tagList(
+          div(class = "status-panel",
+              h5("考试状态"),
+              p(strong("已答题数:"), length(rv$answered_items)),
+              p(strong("当前能力估计:"), round(current_theta, 2)),
+              p(strong("当前标准误:"), round(current_se, 2)),
+              p(strong("建议终止:"), ifelse(current_se < 0.45, "是", "否"))
+          ),
+          br(),
+          h5("测量精度进度"),
+          progressBar(
+            id = "se_progress",
+            value = progress_value,
+            total = 100,
+            title = "",
+            display_pct = TRUE
+          )
+        )
+      } else {
+        p("请开始答题...")
+      }
+    } else if (rv$exam_state == "not_started") {
+      p("考试尚未开始")
+    } else {
+      p("考试已结束")
+    }
+  })
+  
+  # 结果面板
+  output$result_panel <- renderUI({
+    if (rv$exam_state == "finished") {
+      final_ability <- tail(rv$theta_history, 1)
+      final_se <- tail(rv$se_history, 1)
+      accuracy <- round(mean(rv$responses) * 100, 1)
+      duration <- round(difftime(rv$end_time, rv$start_time, units = "mins"), 1)
+      
+      tagList(
+        wellPanel(
+          h3("考试结果"),
+          div(class = "result-box",
+              h4("基本信息"),
+              p(strong("考生:"), input$name),
+              p(strong("学号:"), input$student_id),
+              p(strong("考试时间:"), duration, "分钟"),
+              p(strong("作答题数:"), length(rv$answered_items)),
+              p(strong("答对题数:"), sum(rv$responses)),
+              p(strong("正确率:"), accuracy, "%"),
+              
+              hr(),
+              h4("能力评估"),
+              p(strong("最终能力估计:"), round(final_ability, 3)),
+              p(strong("最终测量标准误:"), round(final_se, 3)),
+              p(strong("测量精度:"), ifelse(final_se < 0.45, "优秀", "良好"))
+          )
+        ),
+        
+        wellPanel(
+          h4("能力估计变化过程"),
+          renderPlot({
+            if (length(rv$theta_history) > 1) {
+              df <- data.frame(
+                step = 1:length(rv$theta_history),
+                theta = rv$theta_history,
+                se = rv$se_history
+              )
+              
+              ggplot(df, aes(x = step, y = theta)) +
+                geom_line(color = "blue", size = 1) +
+                geom_point(color = "blue", size = 2) +
+                geom_ribbon(aes(ymin = theta - se, ymax = theta + se), 
+                            alpha = 0.2, fill = "blue") +
+                geom_hline(yintercept = final_ability, linetype = "dashed", color = "red") +
+                labs(x = "题序", y = "能力估计", 
+                     title = "能力估计变化过程",
+                     subtitle = paste("最终能力:", round(final_ability, 3), 
+                                      "标准误:", round(final_se, 3))) +
+                theme_minimal() +
+                theme(plot.title = element_text(hjust = 0.5),
+                      plot.subtitle = element_text(hjust = 0.5))
+            }
+          })
+        ),
+        
+        wellPanel(
+          h4("详细答题记录"),
+          renderTable({
+            if (length(rv$answered_items) > 0) {
+              data.frame(
+                题序 = 1:length(rv$answered_items),
+                题目ID = sapply(rv$answered_items, function(x) x$id),
+                难度 = sapply(rv$answered_items, function(x) round(x$difficulty, 2)),
+                用户答案 = rv$user_answers,
+                正确答案 = rv$correct_answers,
+                结果 = ifelse(rv$responses, "正确", "错误"),
+                能力估计 = round(rv$theta_history, 3),
+                标准误 = round(rv$se_history, 3)
+              )
+            }
+          })
+        )
+      )
+    }
+  })
+  
+  # 开始考试
+  observeEvent(input$start_exam, {
+    if (input$name == "") {
+      showModal(modalDialog(
+        title = "提示",
+        "请输入您的姓名",
+        easyClose = TRUE
+      ))
+      return()
+    }
+    
+    rv$exam_state <- "in_progress"
+    rv$current_item <- select_initial_item(item_bank())
+    rv$remaining_items <- item_bank()[sapply(item_bank(), function(x) x$id != rv$current_item$id)]
+    rv$start_time <- Sys.time()
+  })
+  
+  # 处理答案选择
+  observeEvent(input$answer_A, { process_answer("A") })
+  observeEvent(input$answer_B, { process_answer("B") })
+  observeEvent(input$answer_C, { process_answer("C") })
+  observeEvent(input$answer_D, { process_answer("D") })
+  
+  # 处理答案
+  process_answer <- function(user_answer) {
+    # 获取当前题目的正确答案
+    correct_answer <- rv$current_item$correct_answer
+    
+    # 判断用户答案是否正确
+    is_correct <- (user_answer == correct_answer)
+    
+    # 显示答题反馈
+    if (is_correct) {
+      showNotification("回答正确！", type = "message", duration = 2)
+    } else {
+      showNotification(paste("回答错误！正确答案是:", correct_answer), type = "warning", duration = 3)
+    }
+    
+    # 记录答案
+    rv$answered_items <- c(rv$answered_items, list(rv$current_item))
+    rv$responses <- c(rv$responses, is_correct)
+    rv$user_answers <- c(rv$user_answers, user_answer)
+    rv$correct_answers <- c(rv$correct_answers, correct_answer)
+    
+    # 更新能力估计
+    difficulties <- sapply(rv$answered_items, function(x) x$difficulty)
+    estimation <- eap_estimation(rv$responses, difficulties)
+    
+    rv$theta_history <- c(rv$theta_history, estimation$theta_hat)
+    rv$se_history <- c(rv$se_history, estimation$se)
+    
+    # 检查终止条件
+    if (should_stop(estimation$se, length(rv$answered_items))) {
+      end_exam()
+      return()
+    }
+    
+    # 选择下一题
+    if (length(rv$remaining_items) > 0) {
+      rv$current_item <- select_next_item(rv$remaining_items, estimation$theta_hat)
+      rv$remaining_items <- rv$remaining_items[sapply(rv$remaining_items, function(x) x$id != rv$current_item$id)]
+    } else {
+      end_exam()
+    }
+  }
+  
+  # 结束考试
+  end_exam <- function() {
+    rv$exam_state <- "finished"
+    rv$end_time <- Sys.time()
+  }
+  
+  # 提前结束考试
+  observeEvent(input$end_exam, {
+    showModal(modalDialog(
+      title = "确认",
+      "确定要提前结束考试吗？",
+      footer = tagList(
+        actionButton("confirm_end", "确定"),
+        modalButton("取消")
+      )
+    ))
+  })
+  
+  observeEvent(input$confirm_end, {
+    removeModal()
+    end_exam()
+  })
+}
+
+# 6. 运行Shiny应用
+shinyApp(ui, server)
+
+# 7. 数据分析函数（用于分析两个考生的结果）
+analyze_cat_results <- function(student1_result, student2_result) {
+  cat("=== CAT算法效果分析 ===\n\n")
+  
+  results_list <- list(student1_result, student2_result)
+  
+  # 创建分析表格
+  analysis_df <- data.frame(
+    考生姓名 = sapply(results_list, function(x) x$student_name),
+    最终能力估计 = round(sapply(results_list, function(x) x$final_ability), 3),
+    最终标准误 = round(sapply(results_list, function(x) x$final_se), 3),
+    作答题数 = sapply(results_list, function(x) x$items_answered),
+    答对题数 = sapply(results_list, function(x) sum(x$responses)),
+    正确率 = round(sapply(results_list, function(x) mean(x$responses)) * 100, 1),
+    平均难度 = round(sapply(results_list, function(x) {
+      mean(sapply(x$answered_items, function(item) item$difficulty))
+    }), 2)
+  )
+  
+  print(analysis_df)
+  
+  # 算法效果评价
+  cat("\n=== 算法效果评价 ===\n")
+  for(i in 1:length(results_list)) {
+    result <- results_list[[i]]
+    cat(sprintf("\n%s:\n", result$student_name))
+    cat(sprintf("  • 测量精度: %s\n", ifelse(result$final_se < 0.3, "优秀", "良好")))
+    cat(sprintf("  • 效率: %d题达到标准误%.3f\n", result$items_answered, result$final_se))
+    cat(sprintf("  • 能力估计稳定性: %.3f\n", sd(diff(result$theta_history))))
+  }
+  
+  return(analysis_df)
+}
+
+# 使用Rasch模型，EAP估计，b最优策略
+# 加载必要的包
+library(shiny)
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(shinyWidgets)
+
+# 1. 读取题库数据
+read_item_bank <- function(file_path) {
+  # 读取Excel文件
+  data <- read_excel(file_path)
+  
+  item_bank <- list()
+  for (i in 1:nrow(data)) {
+    item_bank[[i]] <- list(
+      id = data$题号[i],
+      content = data$题目[i],
+      difficulty = data$难度[i],
+      correct_answer = as.character(data$答案[i]),
+      answer_analysis = data$`答案与解析`[i]
+    )
+  }
+  return(item_bank)
+}
+
+# 2. EAP估计函数
+eap_estimation <- function(responses, difficulties) {
+  # Rasch模型：d = -a*b，这里a=1（Rasch模型），所以d = -b
+  d <- -difficulties
+  a <- rep(1, length(difficulties))  # Rasch模型区分度固定为1
+  c <- rep(0, length(difficulties))  # 猜测参数为0
+  
+  # 计算后验分布
+  posterior_dist <- function(theta, d, a, c, responses) {
+    pd <- dnorm(theta)  # 标准正态先验
+    for (i in 1:length(responses)) {
+      z <- a[i] * theta + d[i]
+      p_correct <- 1 / (1 + exp(-z))  # Rasch模型
+      if (responses[i]) {
+        pd <- pd * p_correct
+      } else {
+        pd <- pd * (1 - p_correct)
+      }
+    }
+    return(pd)
+  }
+  
+  # 设置积分网格
+  theta_grid <- seq(-6, 6, 0.2)
+  
+  # 计算后验分布值
+  posterior_values <- sapply(theta_grid, function(theta) {
+    posterior_dist(theta, d, a, c, responses)
+  })
+  
+  # 计算EAP估计
+  eap <- sum(posterior_values * theta_grid) / sum(posterior_values)
+  
+  # 计算后验标准差
+  psd <- sqrt(sum(posterior_values * (theta_grid - eap)^2) / sum(posterior_values))
+  
+  return(list(theta_hat = eap, se = psd))
+}
+
+# 3. CAT算法核心函数（限制最大题数37题）
+select_next_item <- function(remaining_items, current_ability) {
+  if (length(remaining_items) == 0) return(NULL)
+  difficulties <- sapply(remaining_items, function(item) item$difficulty)
+  best_index <- which.min(abs(difficulties - current_ability))
+  return(remaining_items[[best_index]])
+}
+
+select_initial_item <- function(item_bank) {
+  difficulties <- sapply(item_bank, function(item) item$difficulty)
+  initial_index <- which.min(abs(difficulties))
+  return(item_bank[[initial_index]])
+}
+
+# 修改点1：修改终止条件，只保留最大题数限制
+should_stop <- function(se, items_answered, max_items = 37) {
+  # 只保留最大题数限制，删除精度控制
+  items_answered >= max_items
+}
+
+# 4. Shiny应用UI
+ui <- fluidPage(
+  tags$head(
+    tags$style(HTML("
+      .well {
+        background-color: #f8f9fa;
+        border: 1px solid #dee2e6;
+      }
+      .question-box {
+        background-color: white;
+        border: 2px solid #007bff;
+        border-radius: 10px;
+        padding: 20px;
+        margin: 10px 0;
+      }
+      .result-box {
+        background-color: #e9ecef;
+        border-radius: 10px;
+        padding: 15px;
+        margin: 10px 0;
+      }
+      .option-btn {
+        margin: 5px;
+        width: 80px;
+      }
+      .status-panel {
+        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        color: white;
+        padding: 15px;
+        border-radius: 10px;
+        margin: 10px 0;
+      }
+      .max-items-info {
+        background-color: #ffc107;
+        color: #856404;
+        padding: 10px;
+        border-radius: 5px;
+        margin: 10px 0;
+        font-weight: bold;
+        text-align: center;
+      }
+    "))
+  ),
+  
+  titlePanel("CAT自适应考试系统 - 公务员考试模拟", windowTitle = "CAT考试"),
+  
+  sidebarLayout(
+    sidebarPanel(
+      width = 4,
+      wellPanel(
+        h4("考生信息"),
+        textInput("name", "姓名:", value = "", placeholder = "请输入您的姓名"),
+        selectInput("student_id", "学号:", choices = c("选择学号", paste0("2025", 1001:1020))),
+        actionButton("start_exam", "开始考试", class = "btn-primary btn-block"),
+        br(), br(),
+        
+        h4("考试控制"),
+        uiOutput("exam_controls"),
+        
+        br(),
+        h4("当前状态"),
+        uiOutput("current_status")
+      )
+    ),
+    
+    mainPanel(
+      width = 8,
+      # 欢迎页面
+      uiOutput("welcome_panel"),
+      
+      # 考试进行中
+      uiOutput("exam_panel"),
+      
+      # 考试结果
+      uiOutput("result_panel")
+    )
+  )
+)
+
+# 5. Shiny服务器逻辑
+server <- function(input, output, session) {
+  # 反应式值
+  rv <- reactiveValues(
+    exam_state = "not_started",
+    current_item = NULL,
+    remaining_items = list(),
+    answered_items = list(),
+    responses = logical(0),
+    user_answers = character(0),
+    correct_answers = character(0),
+    theta_history = numeric(0),
+    se_history = numeric(0),
+    start_time = NULL,
+    end_time = NULL
+  )
+  
+  # 读取题库
+  item_bank <- reactive({
+    read_item_bank('D:/Documents/BNU/课程/教育测量/CAT小组作业/题库.xlsx')
+  })
+  
+  # 欢迎面板
+  output$welcome_panel <- renderUI({
+    if (rv$exam_state == "not_started") {
+      tagList(
+        wellPanel(
+          h3("欢迎参加CAT自适应考试 - 公务员考试模拟"),
+          div(class = "max-items-info",
+              p(icon("exclamation-triangle"), "重要提示：本次考试固定为37题，无精度控制")
+          ),
+          p("本系统采用计算机化自适应测验(CAT)技术，基于Rasch模型和EAP估计，能够根据您的答题情况动态调整题目难度。"),
+          br(),
+          h4("考试特点："),
+          tags$ul(
+            tags$li("题目难度会随着您的表现动态调整"),
+            tags$li(strong("固定题数：37题（无精度控制）")),
+            tags$li("实时显示能力估计和测量精度")
+          ),
+          br(),
+          h4("操作说明："),
+          tags$ol(
+            tags$li("在左侧填写姓名和学号"),
+            tags$li("点击'开始考试'按钮"),
+            tags$li("阅读题目并从A/B/C/D中选择答案"),
+            tags$li("系统会自动选择下一题，直到答完37题")
+          )
+        )
+      )
+    }
+  })
+  
+  # 考试面板
+  output$exam_panel <- renderUI({
+    if (rv$exam_state == "in_progress" && !is.null(rv$current_item)) {
+      tagList(
+        wellPanel(
+          h3("考试进行中"),
+          div(class = "max-items-info",
+              p(icon("info-circle"), 
+                paste("当前进度：", length(rv$answered_items) + 1, "/37题"))
+          ),
+          div(class = "question-box",
+              h4(paste("第", length(rv$answered_items) + 1, "题")),
+              h5(paste("题目难度:", round(rv$current_item$difficulty, 2))),
+              hr(),
+              HTML(gsub("\n", "<br>", rv$current_item$content))
+          )
+        )
+      )
+    }
+  })
+  
+  # 考试控制
+  output$exam_controls <- renderUI({
+    if (rv$exam_state == "in_progress") {
+      tagList(
+        h5("请选择答案:"),
+        fluidRow(
+          column(3, actionButton("answer_A", "A", class = "btn-info option-btn")),
+          column(3, actionButton("answer_B", "B", class = "btn-info option-btn")),
+          column(3, actionButton("answer_C", "C", class = "btn-info option-btn")),
+          column(3, actionButton("answer_D", "D", class = "btn-info option-btn"))
+        ),
+        br(),
+        actionButton("end_exam", "提前结束考试", class = "btn-warning btn-block")
+      )
+    }
+  })
+  
+  # 当前状态
+  output$current_status <- renderUI({
+    if (rv$exam_state == "in_progress") {
+      if (length(rv$theta_history) > 0) {
+        current_theta <- tail(rv$theta_history, 1)
+        current_se <- tail(rv$se_history, 1)
+        progress_value <- (length(rv$answered_items) / 37) * 100  # 修改点2：改为显示答题进度
+        
+        tagList(
+          div(class = "status-panel",
+              h5("考试状态"),
+              p(strong("已答题数:"), length(rv$answered_items), "/37"),  # 修改点3：显示总题数
+              p(strong("剩余题数:"), 37 - length(rv$answered_items)),    # 修改点4：添加剩余题数
+              p(strong("当前能力估计:"), round(current_theta, 2)),
+              p(strong("当前标准误:"), round(current_se, 2))
+              # 修改点5：删除了"建议终止"提示
+          ),
+          br(),
+          h5("答题进度"),  # 修改点6：修改进度条标题
+          progressBar(
+            id = "progress",
+            value = progress_value,
+            total = 100,
+            title = "",
+            display_pct = TRUE
+          )
+        )
+      } else {
+        p("请开始答题...")
+      }
+    } else if (rv$exam_state == "not_started") {
+      p("考试尚未开始")
+    } else {
+      p("考试已结束")
+    }
+  })
+  
+  # 结果面板
+  output$result_panel <- renderUI({
+    if (rv$exam_state == "finished") {
+      final_ability <- tail(rv$theta_history, 1)
+      final_se <- tail(rv$se_history, 1)
+      accuracy <- round(mean(rv$responses) * 100, 1)
+      duration <- round(difftime(rv$end_time, rv$start_time, units = "mins"), 1)
+      
+      tagList(
+        wellPanel(
+          h3("考试结果"),
+          div(class = "result-box",
+              h4("基本信息"),
+              p(strong("考生:"), input$name),
+              p(strong("学号:"), input$student_id),
+              p(strong("考试时间:"), duration, "分钟"),
+              p(strong("作答题数:"), length(rv$answered_items), "/37"),  # 修改点7：显示总题数
+              p(strong("答对题数:"), sum(rv$responses)),
+              p(strong("正确率:"), accuracy, "%"),
+              
+              hr(),
+              h4("能力评估"),
+              p(strong("最终能力估计:"), round(final_ability, 3)),
+              p(strong("最终测量标准误:"), round(final_se, 3)),
+              p(strong("终止原因:"), ifelse(length(rv$answered_items) >= 37, 
+                                        "已达到最大题数(37题)", "提前结束"))
+          )
+        ),
+        
+        wellPanel(
+          h4("能力估计变化过程"),
+          renderPlot({
+            if (length(rv$theta_history) > 1) {
+              df <- data.frame(
+                step = 1:length(rv$theta_history),
+                theta = rv$theta_history,
+                se = rv$se_history
+              )
+              
+              ggplot(df, aes(x = step, y = theta)) +
+                geom_line(color = "blue", size = 1) +
+                geom_point(color = "blue", size = 2) +
+                geom_ribbon(aes(ymin = theta - se, ymax = theta + se), 
+                            alpha = 0.2, fill = "blue") +
+                geom_hline(yintercept = final_ability, linetype = "dashed", color = "red") +
+                geom_vline(xintercept = 37, linetype = "dashed", color = "red", alpha = 0.5) +
+                annotate("text", x = 37, y = min(df$theta), 
+                         label = "37题", hjust = 1.1, vjust = -1, color = "red") +
+                labs(x = "题序", y = "能力估计", 
+                     title = "能力估计变化过程",
+                     subtitle = paste("最终能力:", round(final_ability, 3), 
+                                      "标准误:", round(final_se, 3))) +
+                theme_minimal() +
+                theme(plot.title = element_text(hjust = 0.5),
+                      plot.subtitle = element_text(hjust = 0.5))
+            }
+          })
+        ),
+        
+        wellPanel(
+          h4("详细答题记录"),
+          renderTable({
+            if (length(rv$answered_items) > 0) {
+              data.frame(
+                题序 = 1:length(rv$answered_items),
+                题目ID = sapply(rv$answered_items, function(x) x$id),
+                难度 = sapply(rv$answered_items, function(x) round(x$difficulty, 2)),
+                用户答案 = rv$user_answers,
+                正确答案 = rv$correct_answers,
+                结果 = ifelse(rv$responses, "正确", "错误"),
+                能力估计 = round(rv$theta_history, 3),
+                标准误 = round(rv$se_history, 3)
+              )
+            }
+          })
+        )
+      )
+    }
+  })
+  
+  # 开始考试
+  observeEvent(input$start_exam, {
+    if (input$name == "") {
+      showModal(modalDialog(
+        title = "提示",
+        "请输入您的姓名",
+        easyClose = TRUE
+      ))
+      return()
+    }
+    
+    rv$exam_state <- "in_progress"
+    rv$current_item <- select_initial_item(item_bank())
+    rv$remaining_items <- item_bank()[sapply(item_bank(), function(x) x$id != rv$current_item$id)]
+    rv$start_time <- Sys.time()
+  })
+  
+  # 处理答案选择
+  observeEvent(input$answer_A, { process_answer("A") })
+  observeEvent(input$answer_B, { process_answer("B") })
+  observeEvent(input$answer_C, { process_answer("C") })
+  observeEvent(input$answer_D, { process_answer("D") })
+  
+  # 处理答案
+  process_answer <- function(user_answer) {
+    # 获取当前题目的正确答案
+    correct_answer <- rv$current_item$correct_answer
+    
+    # 判断用户答案是否正确
+    is_correct <- (user_answer == correct_answer)
+    
+    # 显示答题反馈
+    if (is_correct) {
+      showNotification("回答正确！", type = "message", duration = 2)
+    } else {
+      showNotification(paste("回答错误！正确答案是:", correct_answer), type = "warning", duration = 3)
+    }
+    
+    # 记录答案
+    rv$answered_items <- c(rv$answered_items, list(rv$current_item))
+    rv$responses <- c(rv$responses, is_correct)
+    rv$user_answers <- c(rv$user_answers, user_answer)
+    rv$correct_answers <- c(rv$correct_answers, correct_answer)
+    
+    # 更新能力估计
+    difficulties <- sapply(rv$answered_items, function(x) x$difficulty)
+    estimation <- eap_estimation(rv$responses, difficulties)
+    
+    rv$theta_history <- c(rv$theta_history, estimation$theta_hat)
+    rv$se_history <- c(rv$se_history, estimation$se)
+    
+    # 检查终止条件（修改点8：只检查题数）
+    if (should_stop(estimation$se, length(rv$answered_items))) {
+      end_exam()
+      return()
+    }
+    
+    # 选择下一题
+    if (length(rv$remaining_items) > 0) {
+      rv$current_item <- select_next_item(rv$remaining_items, estimation$theta_hat)
+      rv$remaining_items <- rv$remaining_items[sapply(rv$remaining_items, function(x) x$id != rv$current_item$id)]
+    } else {
+      end_exam()
+    }
+  }
+  
+  # 结束考试
+  end_exam <- function() {
+    rv$exam_state <- "finished"
+    rv$end_time <- Sys.time()
+  }
+  
+  # 提前结束考试
+  observeEvent(input$end_exam, {
+    showModal(modalDialog(
+      title = "确认",
+      "确定要提前结束考试吗？",
+      footer = tagList(
+        actionButton("confirm_end", "确定"),
+        modalButton("取消")
+      )
+    ))
+  })
+  
+  observeEvent(input$confirm_end, {
+    removeModal()
+    end_exam()
+  })
+}
+
+# 6. 运行Shiny应用
+shinyApp(ui, server)
